@@ -242,6 +242,18 @@ export default class AdsService {
     this.random = options.randomFn || Math.random;
     this.visitorIdFactory = options.visitorIdFactory || createRandomUuid;
     this.eventIdFactory = options.eventIdFactory || createRandomUuid;
+    let clientVersion = options.clientVersion;
+    if (!clientVersion) {
+      try {
+        const runtime = globalThis.browser?.runtime || globalThis.chrome?.runtime;
+        clientVersion = runtime?.getManifest?.()?.version;
+      } catch (_) { }
+    }
+    this.contractHeaders = Object.freeze({
+      'X-Ads-Contract-Version': 'ads-events.v1',
+      'X-Ads-Source': 'midori_tab',
+      'X-Ads-Client-Version': /^[a-zA-Z0-9._-]{1,80}$/.test(clientVersion || '') ? clientVersion : 'unknown',
+    });
     this.rewardTokenProvider = options.rewardTokenProvider || (async () => {
       const stored = await this.storage.get(REWARDS_INTEREST_STATE_KEY);
       const state = stored?.value && typeof stored.value === 'object' ? stored.value : stored;
@@ -281,7 +293,7 @@ export default class AdsService {
     else signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(abort, this.timeout);
     try {
-      const response = await this.fetchFn(url, { headers: { Accept: 'application/json', ...(cached?.etag ? { 'If-None-Match': cached.etag } : {}) },
+      const response = await this.fetchFn(url, { headers: { ...this.contractHeaders, Accept: 'application/json', ...(cached?.etag ? { 'If-None-Match': cached.etag } : {}) },
         credentials: 'omit', cache: 'no-cache', signal: controller.signal });
       if (response.status === 304 && cached) {
         writeCatalogSnapshot(context, cached);
@@ -357,6 +369,7 @@ export default class AdsService {
         const response = await this.fetchFn(endpoint, {
           method: 'POST',
           headers: {
+            ...this.contractHeaders,
             'Content-Type': 'application/json',
             Accept: 'application/json',
           },
@@ -420,6 +433,7 @@ export default class AdsService {
       const response = await this.fetchFn(`${this.baseUrl}/api/v1/ads/client-event`, {
         method: 'POST',
         headers: {
+          ...this.contractHeaders,
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
@@ -446,7 +460,7 @@ export default class AdsService {
       const timer = setTimeout(() => controller.abort(), this.timeout);
       try {
         const response = await this.fetchFn(`${this.baseUrl}/api/v1/ads/interaction`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          method: 'POST', headers: { ...this.contractHeaders, 'Content-Type': 'application/json', Accept: 'application/json' },
           credentials: 'omit', keepalive: true, signal: controller.signal, body: JSON.stringify(body),
         });
         try { await response.body?.cancel?.(); } catch (_) { }
@@ -470,7 +484,7 @@ export default class AdsService {
       const timeout = setTimeout(() => controller.abort(), this.timeout);
       try {
         const response = await this.fetchFn(`${this.baseUrl}/api/v1/ads/interaction`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          method: 'POST', headers: { ...this.contractHeaders, 'Content-Type': 'application/json', Accept: 'application/json' },
           credentials: 'omit', keepalive: true, signal: controller.signal, body: JSON.stringify(body),
         });
         try { await response.body?.cancel?.(); } catch (_) { }
@@ -512,7 +526,7 @@ export default class AdsService {
     };
     try {
       const rewardToken = await this.rewardTokenProvider();
-      const headers = { Accept: 'application/json' };
+      const headers = { ...this.contractHeaders, Accept: 'application/json' };
       if (rewardToken) headers['X-Wallet-Token'] = rewardToken;
       const request = async (useCache) => {
         if (signal?.aborted) throw new DOMException('Ads request cancelled', 'AbortError');
