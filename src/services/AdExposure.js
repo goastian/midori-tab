@@ -13,6 +13,7 @@ export function createAdExposureTracker({ ad, onStart, onFinish, now = () => per
     if (!current) return;
     const ended = current;
     current = null;
+    disposed = true;
     const duration = Math.max(0, Math.min(900000, Math.floor(Math.min(now(), deadline) - ended.started)));
     onFinish({ event_id: ended.id, event_type: 'exposure_finished', surface: 'new_tab',
       elapsed_ms: duration, visible_ms: duration, viewable: duration >= 1000, end_reason: reason });

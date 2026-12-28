@@ -199,18 +199,12 @@ function retryAfterDelayMs(response, now = Date.now) {
   if (!rawValue) return null;
 
   if (/^\d+(?:\.\d+)?$/.test(rawValue)) {
-    return Math.min(
-      MAX_IMPRESSION_RETRY_DELAY_MS,
-      Math.max(0, Math.ceil(Number(rawValue) * 1000)),
-    );
+    return Math.ceil(Number(rawValue) * 1000);
   }
 
   const retryAt = Date.parse(rawValue);
   if (!Number.isFinite(retryAt)) return null;
-  return Math.min(
-    MAX_IMPRESSION_RETRY_DELAY_MS,
-    Math.max(0, retryAt - Number(now())),
-  );
+  return Math.max(0, retryAt - Number(now()));
 }
 
 function impressionRetryDelayMs({ attempt, response, random = Math.random, now = Date.now } = {}) {
@@ -293,7 +287,7 @@ export default class AdsService {
     else signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(abort, this.timeout);
     try {
-      const response = await this.fetchFn(url, { headers: { ...this.contractHeaders, Accept: 'application/json', ...(cached?.etag ? { 'If-None-Match': cached.etag } : {}) },
+      const response = await this.#fetchDelivery(url, { headers: { ...this.contractHeaders, Accept: 'application/json', ...(cached?.etag ? { 'If-None-Match': cached.etag } : {}) },
         credentials: 'omit', cache: 'no-cache', signal: controller.signal });
       if (response.status === 304 && cached) {
         writeCatalogSnapshot(context, cached);
@@ -361,43 +355,7 @@ export default class AdsService {
     const maxAttempts = Number.isSafeInteger(requestedAttempts) && requestedAttempts > 0
       ? Math.min(requestedAttempts, 3)
       : DEFAULT_IMPRESSION_ATTEMPTS;
-    const endpoint = `${this.baseUrl}/api/v1/ads/impression`;
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      let retryResponse = null;
-      try {
-        const response = await this.fetchFn(endpoint, {
-          method: 'POST',
-          headers: {
-            ...this.contractHeaders,
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          credentials: 'omit',
-          keepalive: true,
-          body: JSON.stringify({ impression_token: impressionToken }),
-        });
-
-        if (response.ok) return true;
-        try { await response.body?.cancel?.(); } catch (_) { /* ignore */ }
-        if (!isRetryableImpressionStatus(response.status)) return false;
-        retryResponse = response;
-      } catch (_) {
-        // A network failure may have happened before or after server commit.
-        // Replaying the same signed decision is intentionally idempotent.
-      }
-
-      if (attempt < maxAttempts) {
-        await this.sleep(impressionRetryDelayMs({
-          attempt,
-          response: retryResponse,
-          random: this.random,
-          now: this.now,
-        }));
-      }
-    }
-
-    return false;
+    return this.#sendEvent('impression', { impression_token: impressionToken }, options.expiresAt, maxAttempts);
   }
 
   /**
@@ -429,48 +387,18 @@ export default class AdsService {
       if (Number.isSafeInteger(value) && value >= 0) metrics[key] = value;
     }
 
-    try {
-      const response = await this.fetchFn(`${this.baseUrl}/api/v1/ads/client-event`, {
-        method: 'POST',
-        headers: {
-          ...this.contractHeaders,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        credentials: 'omit',
-        keepalive: true,
-        body: JSON.stringify({
-          event_id: eventId.toLowerCase(),
-          event_type: eventType,
-          impression_token: impressionToken,
-          metrics,
-        }),
-      });
-      return response.ok;
-    } catch (_) {
-      return false;
-    }
+    return this.#sendEvent('client-event', {
+      event_id: eventId.toLowerCase(),
+      event_type: eventType,
+      impression_token: impressionToken,
+      metrics,
+    }, options.expiresAt);
   }
 
   async trackBookmarkAction(ad, eventType) {
     if (!this.isConfigured() || !ad?.impression_token || !['bookmark_changed', 'bookmark_removed'].includes(eventType)) return false;
     const body = { event_id: this.eventIdFactory(), event_type: eventType, impression_token: ad.impression_token, surface: 'new_tab' };
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeout);
-      try {
-        const response = await this.fetchFn(`${this.baseUrl}/api/v1/ads/interaction`, {
-          method: 'POST', headers: { ...this.contractHeaders, 'Content-Type': 'application/json', Accept: 'application/json' },
-          credentials: 'omit', keepalive: true, signal: controller.signal, body: JSON.stringify(body),
-        });
-        try { await response.body?.cancel?.(); } catch (_) { }
-        if (response.ok) return true;
-        if (!isRetryableImpressionStatus(response.status)) return false;
-      } catch (_) { }
-      finally { clearTimeout(timer); }
-      if (attempt === 0) await this.sleep(500);
-    }
-    return false;
+    return this.#sendEvent('interaction', body, ad.expires_at);
   }
 
   async trackExposure(ad, event) {
@@ -479,22 +407,46 @@ export default class AdsService {
       event_type: 'exposure_finished', surface: 'new_tab',
       elapsed_ms: event.elapsed_ms, visible_ms: event.visible_ms, viewable: event.viewable,
       end_reason: event.end_reason };
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    return this.#sendEvent('interaction', body);
+  }
+
+  async #sendEvent(path, payload, expiresAt, maxAttempts = 2) {
+    const body = JSON.stringify(payload);
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (expiresAt && !isDecisionActive({ expires_at: expiresAt }, this.now)) return false;
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), this.timeout);
+      const timer = setTimeout(() => controller.abort(), this.timeout);
+      let response;
       try {
-        const response = await this.fetchFn(`${this.baseUrl}/api/v1/ads/interaction`, {
+        response = await this.fetchFn(`${this.baseUrl}/api/v1/ads/${path}`, {
           method: 'POST', headers: { ...this.contractHeaders, 'Content-Type': 'application/json', Accept: 'application/json' },
-          credentials: 'omit', keepalive: true, signal: controller.signal, body: JSON.stringify(body),
+          credentials: 'omit', keepalive: true, signal: controller.signal, body,
         });
-        try { await response.body?.cancel?.(); } catch (_) { }
         if (response.ok) return true;
         if (!isRetryableImpressionStatus(response.status)) return false;
-      } catch (_) { }
-      finally { clearTimeout(timeout); }
-      if (attempt === 0) await this.sleep(500);
+      } catch (_) {
+        // The server deduplicates this exact event ID or impression token.
+      } finally {
+        clearTimeout(timer);
+        try { await response?.body?.cancel?.(); } catch (_) { }
+      }
+      if (attempt === maxAttempts) return false;
+      const wait = impressionRetryDelayMs({ attempt, response, now: this.now, random: this.random });
+      if (wait > 60_000 || (expiresAt && this.now() + wait >= expiresAt * 1000)) return false;
+      await this.sleep(wait);
     }
     return false;
+  }
+
+  async #fetchDelivery(url, options) {
+    const response = await this.fetchFn(url, options);
+    if (![429, 503].includes(response.status)) return response;
+    const wait = impressionRetryDelayMs({ response, now: this.now, random: this.random });
+    if (wait >= this.timeout) return response;
+    try { await response.body?.cancel?.(); } catch (_) { }
+    await this.sleep(wait);
+    options.signal?.throwIfAborted();
+    return this.fetchFn(url, options);
   }
 
   async #requestAd({ device_type, country, language, bookmark_key, signal }) {
@@ -531,7 +483,7 @@ export default class AdsService {
       const request = async (useCache) => {
         if (signal?.aborted) throw new DOMException('Ads request cancelled', 'AbortError');
         const body = useCache ? { ...Object.fromEntries(url.searchParams), cached_ad_id: cached.ad_id, creative_version: cached.creative_version } : null;
-        return this.fetchFn(useCache ? `${url.origin}${url.pathname}/lease` : url.toString(), {
+        return this.#fetchDelivery(useCache ? `${url.origin}${url.pathname}/lease` : url.toString(), {
           method: useCache ? 'POST' : 'GET',
           headers: body ? { ...headers, 'Content-Type': 'application/json' } : headers,
           body: body ? JSON.stringify(body) : undefined,

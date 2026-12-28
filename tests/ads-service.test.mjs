@@ -39,6 +39,7 @@ function makeFetch(responses) {
     return {
       ok: next.status >= 200 && next.status < 300,
       status: next.status,
+      headers: new Headers(next.headers),
       async json() {
         return next.body
       },
@@ -79,7 +80,7 @@ test('fetchNewTabAds returns a fresh signed decision', async () => {
   assert.equal(fetchFn.calls.length, 1)
   assert.match(fetchFn.calls[0].url, /\/api\/v1\/ads\/newtab\?/)
   assert.match(fetchFn.calls[0].url, /device_type=desktop/)
-  assert.match(fetchFn.calls[0].url, /country=US/)
+  assert.equal(new URL(fetchFn.calls[0].url).searchParams.has('country'), false)
   assert.match(fetchFn.calls[0].url, /language=en/)
 })
 
@@ -204,7 +205,7 @@ test('isDecisionActive gates expired decisions with an expiry safety margin', ()
   )
 })
 
-test('retryAfterDelayMs parses header seconds and caps the delay', () => {
+test('retryAfterDelayMs parses header seconds and HTTP dates', () => {
   const now = () => Date.now()
   const seconds = retryAfterDelayMs({
     headers: { get: () => '3' },
@@ -271,4 +272,71 @@ test('trackClientEvent only accepts the allow-listed event types', async () => {
   assert.equal(valid, true)
   assert.equal(fetchFn.calls.length, 1)
   assert.match(fetchFn.calls[0].url, /\/api\/v1\/ads\/client-event$/)
+})
+
+
+test('catalog revalidation and lease renewal retain only the creative between exposures', async () => {
+  const key = 'midori'
+  const bookmark = { key, title: 'Midori', url: 'https://example.org', icon_url: 'https://ads.astian.org/icon',
+    category: 'general', default: true, suggested: true }
+  const version = 'a'.repeat(64)
+  const first = fakeAdResponse({ creative_version: version, creative_contract: 'ads-creative-v1', bookmark_key: key })
+  const compact = { contract_version: first.contract_version, ad_id: first.ad_id, creative_contract: first.creative_contract,
+    creative_version: version, creative_unchanged: true, decision_id: 'dec-2', impression_token: 'token-2',
+    attribution_token: 'attr-2', opportunity_id: 'opp-2', request_id: 'req-2', expires_at: first.expires_at,
+    billing: first.billing, transparency: first.transparency, destination_url: first.destination_url }
+  const changed = { ...first, title: 'Changed', creative_version: 'b'.repeat(64), decision_id: 'dec-3',
+    impression_token: 'token-3' }
+  const { service, fetchFn, storage } = makeService({ fetchFn: makeFetch([
+    { status: 200, headers: { ETag: '"one"' }, body: { contract_version: 'ads-bookmarks-v1', bookmarks: [bookmark] } },
+    { status: 304 }, { status: 200, body: first }, { status: 200, body: compact }, { status: 200, body: changed },
+  ]) })
+  const catalog = await service.fetchBookmarkCatalog()
+  assert.deepEqual(await service.fetchBookmarkCatalog(), catalog)
+  assert.equal(fetchFn.calls[1].opts.headers['If-None-Match'], '"one"')
+  const results = []
+  for (let i = 0; i < 3; i++) results.push(await service.fetchNewTabAds({ bookmark_key: key }))
+  assert.deepEqual(results.map(result => result.ad.decision_id), ['dec-1', 'dec-2', 'dec-3'])
+  assert.deepEqual(results.map(result => result.ad.title), [first.title, first.title, 'Changed'])
+  assert.deepEqual(results.map(result => result.source), ['fresh', 'cached', 'fresh'])
+  assert.deepEqual(fetchFn.calls.slice(2).map(call => [new URL(call.url).pathname.split('/').pop(), call.opts.method]),
+    [['newtab', 'GET'], ['lease', 'POST'], ['lease', 'POST']])
+  assert.equal(JSON.parse(fetchFn.calls[3].opts.body).creative_version, version)
+  assert.doesNotMatch(JSON.stringify(storage.state), /decision_id|impression_token/)
+})
+
+for (const status of [429, 503]) {
+  test(`interaction retries ${status} after the server delay with the same ID`, async () => {
+    const sleeps = []
+    const { service, fetchFn } = makeService({ fetchFn: makeFetch([
+      { status, headers: { 'Retry-After': '9' } }, { status: 201 },
+    ]), sleepFn: async ms => sleeps.push(ms) })
+    assert.equal(await service.trackBookmarkAction(fakeAdResponse(), 'bookmark_removed'), true)
+    assert.deepEqual(sleeps, [9000])
+    assert.equal(fetchFn.calls[0].opts.body, fetchFn.calls[1].opts.body)
+    assert.ok(JSON.parse(fetchFn.calls[0].opts.body).event_id)
+  })
+}
+
+test('permanent errors and Retry-After beyond the lease make a single event attempt', async () => {
+  for (const reply of [{ status: 422 }, { status: 429, headers: { 'Retry-After': '99999' } }]) {
+    const { service, fetchFn } = makeService({ fetchFn: makeFetch([reply]) })
+    assert.equal(await service.trackImpression('token', { expiresAt: fakeAdResponse().expires_at }), false)
+    assert.equal(fetchFn.calls.length, 1)
+  }
+})
+
+test('delivery retries rejected requests with identical visitor context and stops on 403', async () => {
+  for (const status of [429, 503]) {
+    const sleeps = []
+    const { service, fetchFn } = makeService({ fetchFn: makeFetch([
+      { status, headers: { 'Retry-After': '2' } }, { status: 204 },
+    ]), sleepFn: async ms => sleeps.push(ms) })
+    assert.equal((await service.fetchNewTabAds({ bookmark_key: 'one' })).source, 'none')
+    assert.deepEqual(sleeps, [2000])
+    assert.equal(fetchFn.calls[0].url, fetchFn.calls[1].url)
+  }
+  const { service, fetchFn } = makeService({ fetchFn: makeFetch([{ status: 403 }]) })
+  assert.equal((await service.fetchNewTabAds()).source, 'error')
+  assert.equal(fetchFn.calls.length, 1)
 })

@@ -43,7 +43,13 @@ export function createBookmarkAdSession(key, callbacks = {}) {
     if (store.currentAd) {
       const ad = store.currentAd;
       exposure = createAdExposureTracker({ ad, onStart: id => { store.currentExposureId = id; },
-        onFinish: event => { if (store.currentExposureId === event.event_id) store.currentExposureId = null; void store.trackExposure(ad, event); } });
+        onFinish: event => {
+          if (store.currentExposureId === event.event_id) store.currentExposureId = null;
+          void store.trackExposure(ad, event);
+          if (store.currentAd?.decision_id === ad.decision_id && !['removed', 'changed'].includes(event.end_reason)) {
+            store.currentAd = null;
+          }
+        } });
       viewability = createAdViewabilityTracker({ onViewable: async () => {
         if (await store.trackImpression()) callbacks.onImpression?.(ad);
       } });
@@ -57,12 +63,12 @@ export function createBookmarkAdSession(key, callbacks = {}) {
         performanceObserver.observe({ type: 'layout-shift', buffered: true });
       } catch { }
     }
-    if (typeof IntersectionObserver === 'undefined') { void load(); return; }
+    if (typeof IntersectionObserver === 'undefined') { if (pageVisible() && !store.hasAd) void load(); return; }
     observer = new IntersectionObserver(entries => {
       const entry = entries[0];
       if (!entry) return;
       if (!store.hasAd) {
-        if (entry.isIntersecting && entry.intersectionRatio >= 0.5) void load();
+        if (pageVisible() && entry.isIntersecting && entry.intersectionRatio >= 0.5) void load();
       } else { viewability?.update(entry); exposure?.update(entry); }
     }, { threshold: [0, 0.5, 1] });
     observer.observe(element);
