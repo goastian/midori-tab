@@ -119,6 +119,35 @@ function fakeAdResponse(overrides = {}) {
   }
 }
 
+for (const [model, scope] of [['cpa', 'confirmed_action'], ['cpi', 'confirmed_acquisition']]) {
+  test(`result pilot negotiates and validates ${model} decisions`, async () => {
+    const payload = fakeAdResponse({
+      contract_version: 'ads-channel-v2',
+      ...(model === 'cpi' ? { attribution_token: null, destination: { type: 'app_landing', platform: 'android' } } : {}),
+      billing: {
+        model, currency: 'USD', amount_micros: 100_001, funding_type: 'prepaid',
+        charge_scope: scope, impression_charge_micros: 0, click_charge_micros: 0,
+      },
+    })
+    const { service, fetchFn } = makeService({
+      extra: { resultPilot: true },
+      fetchFn: makeFetch([
+        { status: 200, body: payload },
+        { status: 200, body: { ...payload, billing: { ...payload.billing, click_charge_micros: 1 } } },
+      ]),
+    })
+    const first = await service.fetchNewTabAds()
+    assert.equal(first.ad?.billing.model, model)
+    assert.equal(fetchFn.calls[0].opts.headers['X-Ads-Contract'], 'ads-channel-v2')
+    assert.equal(fetchFn.calls[0].opts.headers['X-Ads-Billing-Models'], 'vcpm,cpa,cpi')
+    assert.equal(fetchFn.calls[0].opts.headers['X-Ads-Platform'], 'web')
+    assert.equal((await service.fetchNewTabAds()).ad, null)
+
+    const legacy = makeService({ fetchFn: makeFetch([{ status: 200, body: payload }]) })
+    assert.equal((await legacy.service.fetchNewTabAds()).ad, null)
+  })
+}
+
 test('fetchNewTabAds persists a visitor id used on the request', async () => {
   const storage = memoryStorage()
   const fetchFn = makeFetch([{ status: 200, body: fakeAdResponse() }])

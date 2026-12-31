@@ -7,6 +7,10 @@ export function adsApiBase() {
   return String(import.meta.env?.VITE_ADS_API_BASE || 'https://ads.astian.org').trim().replace(/\/+$/, '');
 }
 
+export function adsResultPilot() {
+  return import.meta.env?.VITE_ADS_RESULT_PILOT === 'true';
+}
+
 export function detectDeviceType() {
   if (typeof navigator === 'undefined') return 'desktop';
   const ua = String(navigator.userAgent || '').toLowerCase();
@@ -40,8 +44,8 @@ export function creativeContent(data, baseUrl) {
     creative_contract: data.creative_contract, creative_version: data.creative_version, creative_preview: true };
 }
 
-function snapshotKey({ baseUrl = adsApiBase(), device_type = detectDeviceType(), language = detectLanguage(), bookmark_key = '' } = {}) {
-  return `${SNAPSHOT_PREFIX}${baseUrl}:${device_type}:${String(language).toLowerCase().startsWith('es') ? 'es' : 'en'}${bookmark_key ? `:${bookmark_key}` : ''}`;
+function snapshotKey({ baseUrl = adsApiBase(), device_type = detectDeviceType(), language = detectLanguage(), bookmark_key = '', resultPilot = adsResultPilot() } = {}) {
+  return `${SNAPSHOT_PREFIX}${baseUrl}:${device_type}:${String(language).toLowerCase().startsWith('es') ? 'es' : 'en'}${bookmark_key ? `:${bookmark_key}` : ''}${resultPilot ? ':results' : ''}`;
 }
 
 export function readCreativeSnapshot(context = {}) {

@@ -10,7 +10,7 @@
  */
 
 import { readCatalogSnapshot, writeCatalogSnapshot, normalizeCatalog } from './adsBookmarkCatalog.js';
-import { AD_CREATIVE_FIELDS, adsApiBase, creativeContent, readCreativeSnapshot, writeCreativeSnapshot, clearCreativeSnapshot } from './adCreativeSnapshot.js';
+import { AD_CREATIVE_FIELDS, adsApiBase, adsResultPilot, creativeContent, readCreativeSnapshot, writeCreativeSnapshot, clearCreativeSnapshot } from './adCreativeSnapshot.js';
 
 const DEFAULT_TIMEOUT_MS = 6000;
 const LEGACY_CACHE_KEY_PREFIX = 'ads:newtab:';
@@ -234,6 +234,9 @@ export default class AdsService {
     this.now = options.now || (() => Date.now());
     this.sleep = options.sleepFn || defaultSleep;
     this.random = options.randomFn || Math.random;
+    this.resultPilot = options.resultPilot ?? adsResultPilot();
+    this.deliveryVersion = this.resultPilot ? 'ads-channel-v2' : 'ads-channel-v1';
+    this.cacheScope = this.resultPilot ? ':results' : '';
     this.visitorIdFactory = options.visitorIdFactory || createRandomUuid;
     this.eventIdFactory = options.eventIdFactory || createRandomUuid;
     let clientVersion = options.clientVersion;
@@ -248,6 +251,14 @@ export default class AdsService {
       'X-Ads-Source': 'midori_tab',
       'X-Ads-Client-Version': /^[a-zA-Z0-9._-]{1,80}$/.test(clientVersion || '') ? clientVersion : 'unknown',
     });
+    this.deliveryHeaders = {
+      ...this.contractHeaders,
+      ...(this.resultPilot ? {
+        'X-Ads-Contract': this.deliveryVersion,
+        'X-Ads-Billing-Models': 'vcpm,cpa,cpi',
+        'X-Ads-Platform': 'web',
+      } : {}),
+    };
     this.rewardTokenProvider = options.rewardTokenProvider || (async () => {
       const stored = await this.storage.get(REWARDS_INTEREST_STATE_KEY);
       const state = stored?.value && typeof stored.value === 'object' ? stored.value : stored;
@@ -261,10 +272,10 @@ export default class AdsService {
   }
 
   async cachedNewTabCreative({ device_type = 'desktop', language = 'en', bookmark_key = '' } = {}) {
-    const context = { baseUrl: this.baseUrl, device_type, language, bookmark_key };
+    const context = { baseUrl: this.baseUrl, device_type, language, bookmark_key, resultPilot: this.resultPilot };
     try {
       const visitorId = await this.#resolveVisitorId();
-      const stored = await this.storage.get(`${CREATIVE_CACHE_PREFIX}${this.baseUrl}:${visitorId}:${device_type}:${normalizeContractLanguage(language)}${bookmark_key ? `:${bookmark_key}` : ''}`);
+      const stored = await this.storage.get(`${CREATIVE_CACHE_PREFIX}${this.baseUrl}:${visitorId}:${device_type}:${normalizeContractLanguage(language)}${bookmark_key ? `:${bookmark_key}` : ''}${this.cacheScope}`);
       const creative = creativeContent(stored, this.baseUrl);
       if (creative) writeCreativeSnapshot(context, creative);
       else clearCreativeSnapshot(context);
@@ -273,10 +284,10 @@ export default class AdsService {
   }
 
   async fetchBookmarkCatalog({ device_type = 'desktop', language = 'en', signal } = {}) {
-    const context = { baseUrl: this.baseUrl, device_type, language };
+    const context = { baseUrl: this.baseUrl, device_type, language, resultPilot: this.resultPilot };
     const snapshot = readCatalogSnapshot(context);
     const visitor = await this.#resolveVisitorId();
-    const cacheKey = `ads:catalog:newtab:v1:${this.baseUrl}:${visitor}:${device_type}:${normalizeContractLanguage(language)}`;
+    const cacheKey = `ads:catalog:newtab:v1:${this.baseUrl}:${visitor}:${device_type}:${normalizeContractLanguage(language)}${this.cacheScope}`;
     const stored = await this.storage.get(cacheKey).catch(() => null);
     const cached = normalizeCatalog(stored, this.baseUrl) || snapshot;
     const url = new URL(`${this.baseUrl}${this.path}/catalog`);
@@ -287,7 +298,7 @@ export default class AdsService {
     else signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(abort, this.timeout);
     try {
-      const response = await this.#fetchDelivery(url, { headers: { ...this.contractHeaders, Accept: 'application/json', ...(cached?.etag ? { 'If-None-Match': cached.etag } : {}) },
+      const response = await this.#fetchDelivery(url, { headers: { ...this.deliveryHeaders, Accept: 'application/json', ...(cached?.etag ? { 'If-None-Match': cached.etag } : {}) },
         credentials: 'omit', cache: 'no-cache', signal: controller.signal });
       if (response.status === 304 && cached) {
         writeCatalogSnapshot(context, cached);
@@ -457,7 +468,7 @@ export default class AdsService {
     url.searchParams.set('language', normalizeContractLanguage(language));
     const visitorId = await this.#resolveVisitorId();
     url.searchParams.set('visitor_id', visitorId);
-    const cacheKey = `${CREATIVE_CACHE_PREFIX}${this.baseUrl}:${visitorId}:${device_type}:${normalizeContractLanguage(language)}${bookmark_key ? `:${bookmark_key}` : ''}`;
+    const cacheKey = `${CREATIVE_CACHE_PREFIX}${this.baseUrl}:${visitorId}:${device_type}:${normalizeContractLanguage(language)}${bookmark_key ? `:${bookmark_key}` : ''}${this.cacheScope}`;
     let cached = null;
     try {
       const stored = await this.storage.get(cacheKey);
@@ -471,14 +482,14 @@ export default class AdsService {
     if (signal?.aborted) onAbort();
     else signal?.addEventListener('abort', onAbort, { once: true });
     const timeoutId = controller ? setTimeout(() => controller.abort(), this.timeout) : null;
-    const snapshotContext = { baseUrl: this.baseUrl, device_type, language, bookmark_key };
+    const snapshotContext = { baseUrl: this.baseUrl, device_type, language, bookmark_key, resultPilot: this.resultPilot };
     const removeCache = async () => {
       clearCreativeSnapshot(snapshotContext);
       try { await this.storage.remove(cacheKey); } catch (_) { }
     };
     try {
       const rewardToken = await this.rewardTokenProvider();
-      const headers = { ...this.contractHeaders, Accept: 'application/json' };
+      const headers = { ...this.deliveryHeaders, Accept: 'application/json' };
       if (rewardToken) headers['X-Wallet-Token'] = rewardToken;
       const request = async (useCache) => {
         if (signal?.aborted) throw new DOMException('Ads request cancelled', 'AbortError');
@@ -632,7 +643,11 @@ export default class AdsService {
 
   #isValidBilling(billing) {
     if (!billing || typeof billing !== 'object' || Array.isArray(billing)) return false;
-    if (billing.model !== 'vcpm') return false;
+    if (billing.model !== 'vcpm') {
+      const scope = { cpa: 'confirmed_action', cpi: 'confirmed_acquisition' }[billing.model];
+      if (!this.resultPilot || typeof scope !== 'string' || billing.charge_scope !== scope ||
+          billing.impression_charge_micros !== 0 || billing.click_charge_micros !== 0) return false;
+    }
     if (!['house', 'prepaid'].includes(billing.funding_type)) return false;
     if (!Number.isSafeInteger(billing.amount_micros) || billing.amount_micros < 0) return false;
     if (!/^[A-Z]{3}$/.test(billing.currency)) return false;
@@ -654,7 +669,7 @@ export default class AdsService {
   }
 
   #isValidContract(data) {
-    if (!data || data.contract_version !== 'ads-channel-v1') return false;
+    if (!data || data.contract_version !== this.deliveryVersion) return false;
     if (data.format_id !== 'newtab_icon_v1') return false;
     if (data.channel !== 'midori_tab' || data.placement !== 'new_tab') return false;
     const validAdId = (Number.isSafeInteger(data.ad_id) && data.ad_id > 0)
@@ -667,9 +682,12 @@ export default class AdsService {
       data.icon_url,
       data.destination_url,
       data.impression_token,
-      data.attribution_token,
     ];
     if (!validAdId || requiredStrings.some(value => typeof value !== 'string' || !value.trim())) return false;
+    if (data.billing?.model === 'cpi') {
+      if (data.attribution_token || data.destination?.type !== 'app_landing' ||
+          !['android', 'ios'].includes(data.destination?.platform)) return false;
+    } else if (!data.attribution_token) return false;
     const fundingType = data.billing?.funding_type;
     if (
       typeof data.disclosure_required !== 'boolean'

@@ -1,4 +1,4 @@
-import { adsApiBase, detectDeviceType, detectLanguage } from './adCreativeSnapshot.js';
+import { adsApiBase, adsResultPilot, detectDeviceType, detectLanguage } from './adCreativeSnapshot.js';
 
 const PREFIX = 'ads:catalog:visible:v1:';
 const HIDDEN_PREFIX = 'ads:bookmarks:hidden:v1:';
@@ -24,8 +24,8 @@ export function normalizeCatalog(data, baseUrl = adsApiBase()) {
   } catch { return null; }
 }
 
-function snapshotKey({ baseUrl = adsApiBase(), device_type = detectDeviceType(), language = detectLanguage() } = {}) {
-  return `${PREFIX}${baseUrl}:${device_type}:${String(language).startsWith('es') ? 'es' : 'en'}`;
+function snapshotKey({ baseUrl = adsApiBase(), device_type = detectDeviceType(), language = detectLanguage(), resultPilot = adsResultPilot() } = {}) {
+  return `${PREFIX}${baseUrl}:${device_type}:${String(language).startsWith('es') ? 'es' : 'en'}${resultPilot ? ':results' : ''}`;
 }
 
 export function readCatalogSnapshot(context = {}) {
